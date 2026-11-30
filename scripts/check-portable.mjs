@@ -13,6 +13,9 @@ const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
 const NATIVE_EXT = /\.(node|dll|so|dylib|wasm|jnilib)$/;
 const SUSPICIOUS = [/node_modules[/\\](?:lightningcss|esbuild|@esbuild|@rolldown|@swc|fsevents|node-gyp)/];
+// The only native runtime dependency: prebuilt flock/LockFileEx binaries for
+// the platforms Cairn supports. No other runtime dep may ship native code.
+const ALLOWED_NATIVE_DEP = 'fs-ext-extra-prebuilt';
 
 const pkg = JSON.parse(fs.readFileSync(path.join(ROOT, 'package.json'), 'utf8'));
 const files = pkg.files ?? [];
@@ -46,13 +49,36 @@ for (const dep of deps) {
       if (entry.name === 'node_modules' || entry.name === '.cache') continue;
       const p = path.join(dir, entry.name);
       if (entry.isDirectory()) walk(p, depth + 1);
-      else if (NATIVE_EXT.test(p)) errors.push(`native artifact in runtime dep ${dep}: ${path.relative(ROOT, p)}`);
+      else if (NATIVE_EXT.test(p) && dep !== ALLOWED_NATIVE_DEP) {
+        errors.push(`native artifact in runtime dep ${dep}: ${path.relative(ROOT, p)}`);
+      }
     }
   };
   walk(modDir);
 }
 
-// 3) Dev-only transitive deps that happen to be platform-specific must not be
+// 3) The prebuilt lock must actually exist for every platform/Node version we
+//    claim to support. Presence of a dependency is not evidence of a binary.
+if (deps.includes(ALLOWED_NATIVE_DEP)) {
+  const binaries = path.join(ROOT, 'node_modules', ALLOWED_NATIVE_DEP, 'binaries');
+  const targets = [
+    'linux-x64-glibc',
+    'linux-arm64-glibc',
+    'darwin-x64',
+    'darwin-arm64',
+    'win32-x64',
+    'win32-arm64',
+  ];
+  const abis = ['115', '127', '137']; // Node 20, 22, 24
+  for (const target of targets) {
+    for (const abi of abis) {
+      const file = `fs-ext-${target}-node-abi${abi}.node`;
+      if (!fs.existsSync(path.join(binaries, file))) errors.push(`missing prebuilt lock binary: ${file}`);
+    }
+  }
+}
+
+// 4) Dev-only transitive deps that happen to be platform-specific must not be
 //    reachable from the runtime tree. We just flag them for review.
 const devDeps = Object.keys(pkg.devDependencies ?? {});
 for (const dep of devDeps) {
@@ -71,4 +97,4 @@ if (errors.length) {
   process.exit(1);
 }
 
-console.log(`Portability OK: ${files.length} shipped dirs/files, ${deps.length} runtime deps, no native binaries.`);
+console.log(`Portability OK: ${files.length} shipped dirs/files, ${deps.length} runtime deps, only the prebuilt OS-lock binary is native.`);

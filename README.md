@@ -9,7 +9,7 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Node: >=20.19](https://img.shields.io/badge/node-%3E%3D20.19-brightgreen.svg)](package.json)
 [![TypeScript: 5.9](https://img.shields.io/badge/TypeScript-5.9-blue.svg)](tsconfig.json)
-[![Zero Native Binaries](https://img.shields.io/badge/dependencies-0%20native-success.svg)](scripts/check-portable.mjs)
+[![Prebuilt OS Lock](https://img.shields.io/badge/dependencies-1%20prebuilt--native-blue.svg)](scripts/check-portable.mjs)
 [![Docker Ready](https://img.shields.io/badge/docker-multi--arch-blue.svg)](Dockerfile)
 
 [Quickstart](#quickstart) • [Why Cairn?](#why-cairn) • [Supported Agents](#supported-agents--ides) • [MCP Tools](#mcp-tools-reference) • [Web Workspace](#interactive-web-workspace) • [Cloud Deployment](#cloud--docker-deployment) • [Security](#security-posture)
@@ -42,7 +42,7 @@ Every modern coding agent — **Claude Code, Cursor, Antigravity, Codex, Copilot
 
 ## Quickstart
 
-Requires **Node.js 20+**.
+Requires **Node.js 20.19 or later**. The packaged native lock is checked for Node 20, 22, and 24; see [platform support](#platform-support-for-the-native-workspace-lock).
 
 ### 1. Install the CLI
 
@@ -273,6 +273,18 @@ Found a vulnerability? Report it privately using the [security policy](SECURITY.
 - 🧹 **Automatic Secret Redaction**: Titles, note bodies, and diffs are scrubbed for API keys, private keys, AWS tokens, GitHub PATs, and credentials before writing to disk.
 - 📁 **Path & Workspace Isolation**: `.env` files, credential stores, build directories, and binaries are strictly excluded from capture.
 
+### Platform support for the native workspace lock
+
+Cairn uses a prebuilt `fs-ext` binary (`flock` on Linux/macOS, `LockFileEx` on Windows). The dependency contains prebuilds for the following targets; the CI matrix is configured but its new distribution-install jobs have not yet been verified on GitHub:
+
+| Platform | Architectures | Node versions | CI status |
+| --- | --- | --- | --- |
+| Linux glibc | x64, arm64 | 20, 22, 24 | CI configured |
+| macOS | x64 | 20, 22, 24 | CI configured |
+| Windows | x64 | 20, 22, 24 | CI configured; Node 24 tested locally |
+
+Not verified: macOS arm64 and Windows arm64 (no reliable hosted runners), Linux musl (no prebuilt binary), and Node versions other than 20/22/24 (prebuilds may exist but are not CI-tested). NFS and other network filesystems are unsupported for locking; use a local NTFS/APFS/HFS+/ext4 filesystem. Unsupported platform/ABI combinations fail with an actionable error at startup.
+
 ### Managing Passwords
 
 ```bash
@@ -317,7 +329,7 @@ npm run build
 # Run unit & integration test suite (29 tests)
 npm test
 
-# Verify zero-native-dependency contract
+# Verify only the prebuilt OS-lock dependency ships native binaries
 npm run check:portable
 ```
 

@@ -38,9 +38,39 @@ jobs:
       - run: npm audit --omit=dev
         continue-on-error: true
 
+  dist-install:
+    # Verifies the published artifact, not just the source tree: pack, install
+    # into a clean consumer with install scripts disabled, run the installed
+    # CLI, then acquire/release the native lock and verify contention + crash
+    # recovery. Only runner combinations GitHub actually hosts are listed.
+    # macOS arm64 and Windows arm64 have no reliable hosted runner here;
+    # Linux musl has no prebuilt binary. Those combinations are documented as
+    # unverified rather than claimed by a binary's presence.
+    name: dist (${{ matrix.os }}, node ${{ matrix.node }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os:
+          - ubuntu-latest
+          - ubuntu-24.04-arm
+          - macos-15-intel
+          - windows-latest
+        node: [20, 22, 24]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node }}
+      - run: npm ci --ignore-scripts
+      - run: npm run build
+      - run: node scripts/check-portable.mjs
+      - name: Clean tarball install + native lock smoke
+        run: node scripts/verify-install.mjs --pack
+
   portability:
-    # Confirms the published package contains no native binaries and that the
-    # runtime dependency tree is pure JavaScript on every platform.
+    # Confirms the published package ships only the prebuilt OS-lock binary and
+    # that all other runtime dependency code is pure JavaScript.
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4

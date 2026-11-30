@@ -153,6 +153,15 @@ function summaryOnly(store: Store, note: Parameters<Store['index']['summary']>[0
   return store.index.summary(note);
 }
 
+/** Only the vault's real state directory is internal; "state" in a note name is not. */
+export function shouldRefreshForPath(vaultDir: string, filename: string | null | undefined): boolean {
+  if (!filename) return true;
+  let rel = String(filename).replace(/\\/g, '/').replace(/^\.\//, '');
+  if (path.isAbsolute(rel)) rel = path.relative(vaultDir, rel).replace(/\\/g, '/');
+  const stateDir = path.relative(vaultDir, path.join(vaultDir, 'state')).replace(/\\/g, '/');
+  return !(rel === stateDir || rel.startsWith(`${stateDir}/`));
+}
+
 function contentKind(request: http.IncomingMessage): string {
   const raw = request.headers['content-type'];
   const value = Array.isArray(raw) ? raw[0] : raw;
@@ -454,7 +463,9 @@ export async function startUiServer(options: UiServerOptions): Promise<UiServer>
     debounce = setTimeout(() => {
       debounce = null;
       try {
-        store.index.refresh();
+        // Force a rescan: in-place content edits do not change any directory
+        // mtime, so the cheap fingerprint check would miss them.
+        store.index.refresh(true);
         broadcast({ type: 'refresh', at: new Date().toISOString() });
       } catch {
         // A transient read error should not kill live updates.
@@ -464,7 +475,7 @@ export async function startUiServer(options: UiServerOptions): Promise<UiServer>
 
   try {
     watcher = fs.watch(store.vault.dir, { recursive: true }, (_event, filename) => {
-      if (filename && String(filename).includes('state')) return;
+      if (!shouldRefreshForPath(store.vault.dir, filename ? String(filename) : null)) return;
       scheduleRefresh();
     });
     watcher.on('error', () => {

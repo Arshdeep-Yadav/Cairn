@@ -137,6 +137,26 @@ export function getCommit(cwd: string, ref = 'HEAD'): GitCommit | null {
   };
 }
 
+/** Staged (index) contents, used for fingerprints without writing raw content to the vault. */
+export function getIndexBlobs(root: string, paths: string[]): Map<string, Buffer> {
+  const blobs = new Map<string, Buffer>();
+  for (const file of paths) {
+    try {
+      const blob = execFileSync('git', ['show', `:${file}`], {
+        cwd: root,
+        encoding: 'buffer',
+        stdio: ['ignore', 'pipe', 'ignore'],
+        timeout: 8000,
+        windowsHide: true,
+      });
+      blobs.set(file, blob);
+    } catch {
+      // Newly added/deleted in the index: no blob at this path.
+    }
+  }
+  return blobs;
+}
+
 export function getWorkspace(cwd: string): GitWorkspace | null {
   const root = repoRoot(cwd);
   if (!root) return null;

@@ -4,11 +4,12 @@ import path from 'node:path';
 import { detectProjectName, initVault, resolveVaultDir, Vault, vaultExists } from './vault.js';
 import { VaultIndex, type Neighbor } from './indexer.js';
 import { handle, newId, safeKey } from './ids.js';
-import { isIgnoredPath, isSensitivePath, redactSecrets } from './redact.js';
+import { isIgnoredPath, isSensitivePath, redactSecrets, redactSecretsDeep } from './redact.js';
 import { normalizeFilePath, wikiLink } from './links.js';
 import {
   getCommit,
   getDiff,
+  getIndexBlobs,
   getWorkspace,
   projectNameForRepo,
   repoRoot,
@@ -40,6 +41,15 @@ import {
   type WorklogState,
 } from './types.js';
 import { renderContext } from './format.js';
+
+/** Broadcast messages stay unread per recipient instead of flipping one global status. */
+function isUnreadFor(note: Note, agent: string): boolean {
+  if (note.to.includes('*')) {
+    const readBy = Array.isArray(note.metadata?.readBy) ? note.metadata.readBy.map(String) : [];
+    return !readBy.includes(agent);
+  }
+  return note.status === 'unread';
+}
 
 export interface StoreOptions {
   vaultDir: string;
@@ -172,6 +182,27 @@ function fingerprint(value: unknown): string {
   return createHash('sha1').update(JSON.stringify(value)).digest('hex').slice(0, 16);
 }
 
+/** Hash relevant workspace file contents without writing those contents to the vault. */
+function workspaceContentHash(root: string, files: GitFileChange[]): string {
+  const hash = createHash('sha1');
+  const staged = getIndexBlobs(
+    root,
+    files.map((file) => file.path),
+  );
+  for (const file of files) {
+    hash.update(`${file.path}\0${file.status}\0`);
+    const indexBlob = staged.get(file.path);
+    hash.update(indexBlob ? createHash('sha1').update(indexBlob).digest('hex') : '<no-index>');
+    try {
+      const stat = fs.statSync(path.join(root, file.path));
+      hash.update(stat.isFile() ? fs.readFileSync(path.join(root, file.path)) : '<dir>');
+    } catch {
+      hash.update('<missing>');
+    }
+  }
+  return hash.digest('hex').slice(0, 16);
+}
+
 export function openStore(options: OpenStoreOptions = {}): Store {
   const dir = resolveVaultDir({ vault: options.vault, cwd: options.cwd });
   if (!vaultExists(dir)) {
@@ -278,7 +309,9 @@ export class Store {
       updated: isoOrNow(input.updated || input.created),
       body,
       path: '',
-      metadata: { ...(input.metadata || {}) },
+      metadata: this.vault.config.settings.redact
+        ? redactSecretsDeep({ ...(input.metadata || {}) })
+        : { ...(input.metadata || {}) },
       aliases: [],
     };
     if (dedupeKey) note.metadata.dedupe_key = dedupeKey;
@@ -339,7 +372,12 @@ export class Store {
     if (patch.related !== undefined) updated.related = Array.from(new Set(patch.related.filter(Boolean)));
     if (patch.supersedes !== undefined) updated.supersedes = Array.from(new Set(patch.supersedes.filter(Boolean)));
     if (patch.relations !== undefined) updated.relations = normalizeRelations(patch.relations);
-    if (patch.metadata !== undefined) updated.metadata = { ...updated.metadata, ...patch.metadata };
+    if (patch.metadata !== undefined) {
+      const incoming = this.vault.config.settings.redact
+        ? redactSecretsDeep(patch.metadata)
+        : patch.metadata;
+      updated.metadata = { ...updated.metadata, ...incoming };
+    }
     updated.updated = new Date().toISOString();
     this.vault.writeNote(updated);
     this.index.refresh(true);
@@ -621,14 +659,21 @@ export class Store {
       .filter((note) => note.kind === 'message' || note.kind === 'handoff')
       .filter((note) => (project ? note.project === project : true))
       .filter((note) => note.to.includes(agent) || note.to.includes('*'))
-      .filter((note) => (options.unreadOnly !== false ? note.status === 'unread' : true))
+      .filter((note) => (options.unreadOnly !== false ? isUnreadFor(note, agent) : true))
       .filter((note) => (options.includeDone ? true : note.status !== 'done'))
       .sort((a, b) => Date.parse(b.updated) - Date.parse(a.updated))
       .slice(0, limit);
     if (options.markRead) {
       const now = new Date().toISOString();
       for (const note of notes) {
-        if (note.status === 'unread') {
+        if (note.to.includes('*')) {
+          const readBy = Array.isArray(note.metadata?.readBy) ? note.metadata.readBy.map(String) : [];
+          if (!readBy.includes(agent)) {
+            note.metadata = { ...note.metadata, readBy: [...readBy, agent] };
+            note.updated = now;
+            this.vault.writeNote(note);
+          }
+        } else if (note.status === 'unread') {
           note.status = 'read';
           note.updated = now;
           this.vault.writeNote(note);
@@ -661,15 +706,22 @@ export class Store {
       );
       const fileNames = normalizeFiles(filtered.map((file) => file.path));
       const stats = countFileStats(filtered);
+      const allowedPaths = filtered.map((file) => file.path);
+      // Hash file contents, not a redacted/truncated diff: untracked files,
+      // post-truncation edits and values that redact identically all matter.
+      // Only the hash is persisted; raw content never enters the vault.
+      const contentHash = workspaceContentHash(root, filtered);
       const fp = fingerprint({
         head: workspace.head,
         branch: workspace.branch,
         files: filtered.map((file) => `${file.path}:${file.status}:${file.additions}:${file.deletions}`),
+        content: contentHash,
+        withDiff: Boolean(options.includeDiff),
       });
       const dedupeKey = `workspace:${project}:${fp}`;
       const title = `Workspace changes — ${humanizeHandle(project)} — ${new Date().toLocaleString()}`;
       const diff = options.includeDiff
-        ? getDiff(root, 'workspace', undefined, 12_000, filtered.map((file) => file.path))
+        ? getDiff(root, 'workspace', undefined, 1_000_000, allowedPaths).slice(0, 12_000)
         : '';
       const body = [
         `Uncommitted changes on branch \`${workspace.branch || 'detached'}\`${workspace.head ? ` at \`${workspace.head.slice(0, 7)}\`` : ''}.`,
@@ -678,8 +730,19 @@ export class Store {
         '',
         '## Files',
         statText(filtered),
-        ...(diff
-          ? ['', '## Diff', '```diff', diff.slice(0, 12_000), '```', diff.length >= 12_000 ? '_Diff truncated._' : '']
+        ...(options.includeDiff
+          ? [
+              '',
+              '## Diff',
+              ...(diff
+                ? ['```diff', diff.slice(0, 12_000), '```', diff.length >= 12_000 ? '_Diff truncated._' : '']
+                : []),
+              // `git diff HEAD` does not include untracked contents. Say so
+              // rather than letting a reader assume the list is exhaustive.
+              filtered.some((file) => file.status.startsWith('?'))
+                ? '_Untracked files are listed above; their contents are omitted from the diff._'
+                : '',
+            ]
           : []),
       ].join('\n');
       const result = this.write({
@@ -998,7 +1061,7 @@ export class Store {
         .map((note) => this.index.summary(note)),
       messages: notes
         .filter((note) => note.kind === 'message')
-        .filter((note) => note.status === 'unread')
+        .filter((note) => isUnreadFor(note, a))
         .filter((note) => note.to.includes(a) || note.to.includes('*'))
         .slice(0, 6)
         .map((note) => this.index.summary(note)),

@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import YAML from 'yaml';
+import { flockSync } from './native-lock.js';
 import {
   DEFAULT_STATUS,
   KIND_FOLDERS,
@@ -18,6 +19,16 @@ import { isSensitivePath } from './redact.js';
 
 export const CAIRN_VERSION = '0.1.0';
 const CONFIG_FILE = 'config.json';
+
+/**
+ * Kernel-backed advisory locks: flock(2) on Linux/macOS, LockFileEx on Windows.
+ * The OS owns the lock on the open file description, so a crashed process
+ * releases it automatically and no lock record ever needs stale cleanup.
+ *
+ * OS locks are held per file handle, so all Vault instances in one process
+ * share a handle and a reentrancy depth for the same lock file.
+ */
+const processLocks = new Map<string, { fd: number; depth: number }>();
 
 function expandHome(input: string): string {
   if (input === '~') return os.homedir();
@@ -148,8 +159,6 @@ export class Vault {
   readonly stateDir: string;
   readonly lockPath: string;
   config: VaultConfig;
-  private lockDepth = 0;
-  private lockFd: number | null = null;
 
   constructor(dir: string) {
     this.dir = path.resolve(dir);
@@ -167,81 +176,73 @@ export class Vault {
   /**
    * Serialize read-modify-write operations across MCP, CLI, and UI processes.
    * Reentrant within one process so callers can compose operations safely.
+   *
+   * Uses an OS advisory lock held on an open file descriptor: flock(2) on
+   * Linux/macOS and LockFileEx on Windows. There is no lock record to become
+   * stale and no pathname to delete; the kernel releases the lock on process
+   * exit, including SIGKILL. Synchronous writes hold the lock for the whole
+   * call because the kernel ties it to the descriptor, not the event loop.
    */
   withWriteLock<T>(fn: () => T, timeoutMs = 10_000): T {
-    if (this.lockDepth > 0) {
-      this.lockDepth += 1;
+    fs.mkdirSync(this.stateDir, { recursive: true, mode: 0o700 });
+    const lockFile = `${this.lockPath}.lock`;
+    const held = processLocks.get(lockFile);
+    if (held) {
+      held.depth += 1;
       try {
         return fn();
       } finally {
-        this.lockDepth -= 1;
+        held.depth -= 1;
       }
     }
+    // Windows LockFileEx needs a read/write handle; append-only handles fail EINVAL.
+    fs.closeSync(fs.openSync(lockFile, 'a', 0o600));
+    const fd = fs.openSync(lockFile, 'r+');
     const started = Date.now();
-    fs.mkdirSync(this.stateDir, { recursive: true, mode: 0o700 });
     for (;;) {
       try {
-        const fd = fs.openSync(this.lockPath, 'wx', 0o600);
-        try {
-          fs.writeFileSync(fd, JSON.stringify({ pid: process.pid, at: Date.now() }));
-        } catch {
-          // The pid is diagnostic only.
-        }
-        this.lockFd = fd;
+        flockSync(fd, 'exnb');
         break;
       } catch (error) {
-        if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
-        if (this.lockIsStale()) {
-          try {
-            fs.rmSync(this.lockPath, { force: true });
-          } catch {
-            // Another process may have removed it first.
-          }
-          continue;
+        const code = (error as NodeJS.ErrnoException).code;
+        const errno = (error as NodeJS.ErrnoException).errno;
+        const busy = code === 'EWOULDBLOCK' || code === 'EAGAIN' || errno === 11 || errno === 37;
+        if (!busy) {
+          fs.closeSync(fd);
+          throw new Error(
+            `Cairn could not acquire the native workspace lock at ${lockFile} ` +
+              `(${(error as Error).message}). Use a local NTFS/APFS/HFS+/ext4 filesystem; ` +
+              `network filesystems such as NFS are unsupported.`,
+          );
         }
         if (Date.now() - started >= timeoutMs) {
-          throw new Error(`Timed out waiting for another Cairn process to finish writing (${this.lockPath}).`);
+          fs.closeSync(fd);
+          throw new Error(
+            `Timed out after ${timeoutMs}ms waiting for another Cairn process to finish writing (${lockFile}).`,
+          );
         }
         sleepSync(20);
       }
     }
-    this.lockDepth = 1;
+    const entry = { fd, depth: 1 };
+    processLocks.set(lockFile, entry);
     try {
       return fn();
     } finally {
-      this.lockDepth = 0;
-      if (this.lockFd !== null) {
+      entry.depth -= 1;
+      if (entry.depth === 0) {
+        processLocks.delete(lockFile);
         try {
-          fs.closeSync(this.lockFd);
+          flockSync(fd, 'un');
+        } catch {
+          // Closing the descriptor releases the OS lock in either case.
+        }
+        try {
+          fs.closeSync(fd);
         } catch {
           // ignore
         }
-        this.lockFd = null;
       }
-      try {
-        fs.rmSync(this.lockPath, { force: true });
-      } catch {
-        // ignore
-      }
-    }
-  }
-
-  private lockIsStale(): boolean {
-    try {
-      const stat = fs.statSync(this.lockPath);
-      if (Date.now() - stat.mtimeMs > 20_000) return true;
-      const raw = fs.readFileSync(this.lockPath, 'utf8');
-      const pid = Number((JSON.parse(raw) as { pid?: number }).pid);
-      if (!Number.isInteger(pid) || pid <= 0) return false;
-      try {
-        process.kill(pid, 0);
-        return false;
-      } catch (error) {
-        return (error as NodeJS.ErrnoException).code === 'ESRCH';
-      }
-    } catch {
-      // If the lock vanished between open and stat, retry immediately.
-      return true;
     }
   }
 

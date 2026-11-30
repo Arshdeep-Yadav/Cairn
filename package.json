@@ -31,6 +31,7 @@
     "test": "npm run build && vitest run",
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "check:portable": "node scripts/check-portable.mjs",
+    "verify:install": "node scripts/verify-install.mjs",
     "prepack": "npm run build && node scripts/check-portable.mjs",
     "prepublishOnly": "npm run build && npm test && node scripts/check-portable.mjs"
   },
@@ -44,6 +45,7 @@
   "homepage": "https://github.com/Arshdeep-Yadav/Cairn#readme",
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.32.2",
+    "fs-ext-extra-prebuilt": "^2.2.17",
     "yaml": "^2.8.1",
     "zod": "^4.6.7"
   },

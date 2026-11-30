@@ -34,7 +34,7 @@ npm run build
 # 4. Run automated tests
 npm test
 
-# 5. Verify package portability (zero native dependencies check)
+# 5. Verify package portability (only the prebuilt OS-lock dependency may be native)
 npm run check:portable
 ```
 

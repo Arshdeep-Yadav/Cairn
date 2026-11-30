@@ -8,6 +8,7 @@ import { AuthManager } from '../src/core/auth.js';
 import { getDiff } from '../src/core/git.js';
 import { handle } from '../src/core/ids.js';
 import { openStore } from '../src/core/store.js';
+import { flockSync } from '../src/core/native-lock.js';
 import { startUiServer, type UiServer } from '../src/cli/ui-server.js';
 
 const ROOT = path.resolve(import.meta.dirname, '..');
@@ -632,10 +633,15 @@ describe('hardening helpers', () => {
       });
     });
     expect(ran).toBe(1);
-    expect(fs.existsSync(vault.lockPath)).toBe(false);
+    const lockFile = `${vault.lockPath}.lock`;
+    expect(fs.existsSync(lockFile)).toBe(true);
 
-    fs.writeFileSync(vault.lockPath, JSON.stringify({ pid: process.pid, at: Date.now() }));
+    // Hold the same OS lock directly, as a foreign process would.
+    fs.closeSync(fs.openSync(lockFile, 'a'));
+    const fd = fs.openSync(lockFile, 'r+');
+    flockSync(fd, 'exnb');
     expect(() => vault.withWriteLock(() => undefined, 80)).toThrow(/Timed out/);
-    fs.rmSync(vault.lockPath, { force: true });
+    flockSync(fd, 'un');
+    fs.closeSync(fd);
   });
 });

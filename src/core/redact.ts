@@ -20,6 +20,18 @@ export function redactSecrets(input: string): string {
   return out;
 }
 
+/** Redact string values at any depth so nested metadata cannot bypass redaction. */
+export function redactSecretsDeep<T>(value: T): T {
+  if (typeof value === 'string') return redactSecrets(value) as T;
+  if (Array.isArray(value)) return value.map((entry) => redactSecretsDeep(entry)) as T;
+  if (value && typeof value === 'object') {
+    const out: Record<string, unknown> = {};
+    for (const [key, entry] of Object.entries(value)) out[key] = redactSecretsDeep(entry);
+    return out as T;
+  }
+  return value;
+}
+
 export function isSensitivePath(filePath: string): boolean {
   const normalized = filePath.replace(/\\/g, '/').toLowerCase();
   const base = normalized.split('/').pop() || normalized;
